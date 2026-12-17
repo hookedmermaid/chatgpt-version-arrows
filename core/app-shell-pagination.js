@@ -552,7 +552,7 @@
       .map(([id]) => id);
     const candidates = new Set();
     for (const [id, module] of modules) {
-      const factorySource = candidateSource(runtime.m[id]);
+      const factorySource = plainImports(candidateSource(runtime.m[id]));
       if (!identityModules.some((identityId) => factorySource.includes(`("${identityId}")`))) continue;
       let names;
       try { names = Object.keys(module?.exports ?? {}); } catch { continue; }
@@ -1305,6 +1305,21 @@
     }
   };
 
+  // ChatGPT also imports modules as interop namespaces: x = n.zO("id", 8),
+  // where x.a is the module's exports. Rewrite that form to x = n("id") and
+  // x.a.name to x.name, so the source patterns below read both forms.
+  const INTEROP_IMPORT = /(?<![$\w.])([$\w]+)(\s*=\s*)([$\w]+)\.zO\(\s*(["'][^"']+["'])\s*,\s*\d+\s*\)/g;
+  const interopAliases = (source) => new Set([...source.matchAll(INTEROP_IMPORT)].map((match) => match[1]));
+  const plainImports = (source, aliases = interopAliases(source)) => {
+    let plain = source.replace(INTEROP_IMPORT, "$1$2$3($4)");
+    for (const alias of aliases) {
+      const name = alias.replace(/\$/g, "\\$");
+      plain = plain.replace(new RegExp(`(^|\\.\\.\\.|[^$\\w.])${name}\\.a(?=\\.)`, "g"),
+        (_, before) => before + alias);
+    }
+    return plain;
+  };
+
   const importedModuleId = (source, alias) => {
     const name = alias.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     const imports = [...source.matchAll(new RegExp(
@@ -1322,7 +1337,7 @@
     const descriptors = { previous: CLIENT_MESSAGES.previousResponse, next: CLIENT_MESSAGES.nextResponse };
     const matches = { previous: new Set(), next: new Set() };
     for (const factory of Object.values(candidate?.m ?? {})) {
-      const source = candidateSource(factory);
+      const source = plainImports(candidateSource(factory));
       if (!Object.values(descriptors).every(({ id }) => source.includes(id))) continue;
       for (const [action, { id }] of Object.entries(descriptors)) {
         const position = source.indexOf(id);
@@ -1544,8 +1559,10 @@
       // that actually defines this function, not the first export encountered.
       const factory = switcherModuleIds.map(id => candidateSource(runtime.m?.[id]))
         .find(source => source.replace(/\s+/g, "").includes(selectorSource));
+      const aliases = interopAliases(factory ?? "");
+      const imports = factory && plainImports(factory, aliases);
       const matches = [];
-      for (const guard of selectorSource.matchAll(/\bif\(([^{};]+)\)\{?return\b/g)) {
+      for (const guard of plainImports(selectorSource, aliases).matchAll(/\bif\(([^{};]+)\)\{?return\b/g)) {
         const parts = guard[1].split("||");
         const reads = parts.map((part) => part.match(/^([$\w]+)\.get\(([$\w]+)\.([$\w]+),([$\w]+)\)$/)).filter(Boolean);
         // Minifiers emit either (0, state.active)(...) or state.active(...).
@@ -1555,7 +1572,7 @@
           .match(/^([$\w]+)\.([$\w]+)\(([$\w]+)\.get\(\1\.([$\w]+),([$\w]+)\)\)$/)).filter(Boolean);
         for (const read of reads) for (const status of active) {
           if (read[1] !== status[3] || read[2] !== status[1] || read[4] !== status[5]) continue;
-          const state = factory && importedExports(runtime, factory, read[2]);
+          const state = imports && importedExports(runtime, imports, read[2]);
           const busySignal = state?.[read[3]], statusSignal = state?.[status[4]], classify = state?.[status[2]];
           if (busySignal?.kind !== "readable-family" || statusSignal?.kind !== "readable-family" ||
               typeof classify !== "function") continue;
@@ -1685,7 +1702,7 @@
 
     const readEditReferences = (factory) => {
       if (!factory) return null;
-      const source = sourceOf(factory);
+      const source = plainImports(sourceOf(factory));
       if (source.includes("editChatGptUserMessage:") && source.includes("promptEdit:")) {
         // The native editor now lives in its own lazy module. Read its imports,
         // keeping the native request resolver instead of reconstructing it.
@@ -1702,7 +1719,7 @@
           return {
             origin: ref('=[$\\w]+\\.get\\(([$\\w]+)\\.([$\\w]+),[$\\w]+\\),[$\\w]+=null=='),
             target: ref('get\\(([$\\w]+)\\.([$\\w]+),\\{conversationId:[$\\w]+,messageId:[$\\w]+\\}\\);if\\(null=='),
-            build: ref('([$\\w]+)\\.([$\\w]+)\\(\\{(?=[^{}]*\\bmessage:[$\\w]+\\.message)(?=[^{}]*\\bprompt:)(?=[^{}]*\\bsystemHints:)'),
+            build: ref('([$\\w]+)\\.([$\\w]+)\\(\\{message:[$\\w]+\\.message,prompt:'),
             resolveHints: ref('([$\\w]+)\\.([$\\w]+)\\([$\\w]+\\.message,[$\\w]+\\.get,[$\\w]+\\)'),
             attachments: ref('([$\\w]+)\\.([$\\w]+)\\([$\\w]+\\.message\\.metadata\\)'),
             currentNode: ref('function [$\\w]+\\(\\)\\{return [$\\w]+\\.get\\(([$\\w]+)\\.([$\\w]+),[$\\w]+\\)\\}'),
@@ -1997,13 +2014,22 @@
               Object.hasOwn(props, "isWorkConversation") && Object.hasOwn(props, "onEditMessage")) type = wrapComponent(type);
           return Reflect.apply(jsx, this, [type, next, key]);
         };
-        const localRequire = function () {
-          const value = Reflect.apply(require, this, arguments);
+        const facade = (value) => {
           if (!value || typeof value.jsx !== "function" || typeof value.jsxs !== "function") return value;
           if (!imports.has(value)) imports.set(value, { ...value, jsx: wrapJsx(value.jsx), jsxs: wrapJsx(value.jsxs) });
           return imports.get(value);
         };
+        const localRequire = function () {
+          return facade(Reflect.apply(require, this, arguments));
+        };
         Object.assign(localRequire, require);
+        // Interop imports bypass the require function above.
+        if (typeof require.zO === "function") {
+          localRequire.zO = function (...args) {
+            const namespace = Reflect.apply(require.zO, require, args);
+            return args.length > 2 ? namespace : { get a() { return facade(namespace.a); } };
+          };
+        }
         return factory(module, exports, localRequire);
       };
       wrappedFactories.add(wrapped);
